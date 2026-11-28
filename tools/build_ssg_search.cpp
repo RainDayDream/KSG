@@ -14,7 +14,7 @@
 template <class DT> static int build(const DT& D, const std::string& init, const std::string& out, const Opt& o);
 
 int main(int argc, char** argv) {
-    std::string base, init, out; Opt o; bool flt = false;
+    std::string base, init, out, metric = "l2"; Opt o; bool flt = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string a = argv[i], v = argv[i + 1];
         if (a == "--base") base = v; else if (a == "--init") init = v; else if (a == "--out") out = v;
@@ -22,15 +22,17 @@ int main(int argc, char** argv) {
         else if (a == "--alpha") o.alpha = std::stof(v); else if (a == "--rounds") o.rounds = std::stoul(v);
         else if (a == "--entries") o.entries = std::stoul(v); else if (a == "--backlink") o.backlink = v != "0";
         else if (a == "--rev") o.rev = std::stoul(v); else if (a == "--save_rounds") o.save_rounds = v != "0"; else if (a == "--fill") o.fill = v != "0";
-        else if (a == "--float") flt = v != "0";
+        else if (a == "--float") flt = v != "0"; else if (a == "--metric") metric = v; else if (a == "--prune") o.prune = v != "0";
     }
+    if (metric == "ip") { DataIP D(base); return build(D, init, out, o); }
+    if (metric != "l2") { std::fprintf(stderr, "--metric l2|ip\n"); return 2; }
     if (flt) { DataF D(base); return build(D, init, out, o); }
     Data D(base); return build(D, init, out, o);
 }
 template <class DT>
 static int build(const DT& D, const std::string& init, const std::string& out, const Opt& o) {
     Graph G = load_graph(init);
-    std::fprintf(stderr, "n=%u init R=%u ; R=%u Lc=%u C=%u alpha=%.2f rounds=%u entries=%u backlink=%d\n", D.n, G.R, o.R, o.Lc, o.C, o.alpha, o.rounds, o.entries, int(o.backlink));
+    std::fprintf(stderr, "n=%u init R=%u ; R=%u Lc=%u C=%u alpha=%.2f rounds=%u entries=%u backlink=%d prune=%d\n", D.n, G.R, o.R, o.Lc, o.C, o.alpha, o.rounds, o.entries, int(o.backlink), int(o.prune));
     for (uint32_t r = 0; r < o.rounds; ++r) {
         auto t0 = std::chrono::steady_clock::now();
         Graph rev = reverse_graph(G, o.rev);

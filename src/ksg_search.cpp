@@ -32,6 +32,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include <cblas.h>
@@ -99,10 +100,13 @@ struct Params {
     int colo_cache = 0;               // --colo-cache n: per-query sector cache
     std::string entry_file;           // --entry-file f: online starters from an in-memory centroid entry index
     std::string dump_expanded;        // --dump-expanded f: binary dump of the SSG nodes expanded by every query (analysis)
+    bool dump_origin = false;         // --dump-origin: with --dump-expanded, also write f.origin (how each expanded node was found)
     std::string latency_dump;         // --latency-dump f: per-query latency (float32 us, query order, no header; same format as BL7_LAT_DUMP)
     std::string colo_file;            // --colo-file f: co-located SSG (see include/colo_graph.h); final result = exact distances of expanded nodes
     std::string sq4_file;             // --sq4-file f (+ --sq4-resident): 4-bit sidecar for in-memory refine
     std::string sqf_file;             // --sqf-file f: affine SQ sidecar for float data of any dimension (include/sqf.h)
+    std::string metric = "l2";        // --metric l2|ip: ip = maximum inner product (float data; see "Inner-product mode" below)
+    float ip_norm2 = 0.f;             // --ip-norm2 m: largest squared norm of the base vectors (ip mode)
     bool mem_graph_ssd = false;       // --mem-graph-ssd: KSG lists read from SSD (O_DIRECT pread per access); only offsets in memory
     std::string mem_graph_compact;    // --mem-graph-compact f: compressed heap KSG adjacency (low-memory variant, include/compact_adj.h)
     std::string pqc_file;             // --pqc-file f: heap-resident PQ codes in place of the SQ codes (low-memory variant, include/pqc.h)
@@ -185,6 +189,7 @@ static bool parse(int argc, char** argv, Params& p) {
         else if (a == "--mem-graph-ssd") p.mem_graph_ssd = true;
         else if (a == "--colo-file") p.colo_file = next();
         else if (a == "--dump-expanded") p.dump_expanded = next();
+        else if (a == "--dump-origin") p.dump_origin = true;
         else if (a == "--latency-dump") p.latency_dump = next();
         else if (a == "--sq-only") p.sq_only = true;
         else if (a == "--colo-perm") p.colo_perm = next();
@@ -199,6 +204,8 @@ static bool parse(int argc, char** argv, Params& p) {
         else if (a == "--entry-file") p.entry_file = next();
         else if (a == "--colo-io") { const std::string v = next(); p.colo_io = v == "uring" ? 1 : v == "pread" ? 2 : 0; }
         else if (a == "--sq4-resident") p.sq4_resident = true;
+        else if (a == "--metric") p.metric = next();
+        else if (a == "--ip-norm2") p.ip_norm2 = std::stof(next());
         else if (a == "--sq4-heap") p.sq4_heap = true;
         else if (a == "--sq4-mix") p.sq4_mix = std::stof(next());
         else if (a == "--ssg_graph-stop-eps") p.stop_eps = std::stof(next());
@@ -259,8 +266,33 @@ static int g_colo_io = 0;   // 0 = mmap, 1 = io_uring O_DIRECT (batch per beam),
 static std::unique_ptr<ksg::ColoGraph> g_colo;   // --colo-file: co-located SSG (vector + neighbours in one record)
 static thread_local std::vector<Neighbor> t_colo_exact;   // exact distances of the nodes expanded in the current query
 static bool g_dump_kind = false;                         // set when --dump-expanded is given
-static thread_local std::vector<uint8_t> t_colo_kind;    // per t_colo_exact entry: 0 = expansion with a new sector read, 2 = expansion served without a new read (cache / same round), 1 = free in-sector expansion (--dump-expanded only)
+static thread_local std::vector<uint8_t> t_colo_kind;
+// --dump-origin (analysis, off by default): for every candidate of the co-located search, how it was met. Bits: 1 = seed handed over
+// by the KSG phase, 2 = neighbour of a node expanded in memory over the KSG, 4 = SSG neighbour in a record read from the SSD; the
+// same source shifted by 3 (8 / 16 / 32) marks the FIRST meeting, which is the one that let it into the candidate list (the
+// visited set admits a node once). t_colo_orig runs parallel to t_colo_exact (0 for free in-sector records).
+static bool g_dump_origin = false;
+static thread_local std::unordered_map<uint32_t, uint8_t> t_orig;
+static thread_local std::vector<uint8_t> t_colo_orig;
+static inline void note_origin(uint32_t v, uint8_t bit, bool first) { uint8_t& o = t_orig[v]; o |= bit; if (first) o |= uint8_t(bit << 3); }
+static inline uint8_t origin_of(uint32_t v) { const auto it = t_orig.find(v); return it == t_orig.end() ? uint8_t(0) : it->second; }    // per t_colo_exact entry: 0 = expansion with a new sector read, 2 = expansion served without a new read (cache / same round), 1 = free in-sector expansion (--dump-expanded only)
 static float g_sq4_mix = 1.f;
+// Inner-product mode (--metric ip, float data): every distance is d(q, x) = |q|^2 + M^2 - 2 <q, x> (M^2 = --ip-norm2), i.e. the
+// squared L2 distance of the MIPS->L2 transform computed from the original vectors, so orderings are inner-product orderings,
+// values stay >= 0 and no other code changes. The SQF estimate is the inner product with the dequantised vector (no transform
+// coordinate, hence no quantisation error from it). Off by default; the L2 paths are untouched.
+static bool g_ip = false;
+static float g_ip_m2 = 0.f;
+static thread_local float t_ip_cq = 0.f;                 // |q|^2 + M^2 of the current query
+static thread_local std::vector<float> t_sqf_qw;         // SQF inner-product weights of the current query
+static thread_local float t_sqf_qb = 0.f;
+static inline float ip_dot(const float* a, const float* b, size_t dim) {
+    __m512 acc = _mm512_setzero_ps(); size_t j = 0;
+    for (; j + 16 <= dim; j += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j), acc);
+    float s = _mm512_reduce_add_ps(acc);
+    for (; j < dim; ++j) s += a[j] * b[j];
+    return s;
+}
 static bool g_sq_only = false;   // --sq-only: every neighbour is scored with the in-memory SQ code (no dense ADC, no exact refine)
 // --entry-file: in-memory entry structure (k-means centroids + representative node ids); starters are computed ONLINE per query
 struct EntryIndex {
@@ -279,7 +311,7 @@ struct EntryIndex {
         for (uint32_t c = 0; c < C; ++c) {   // ||c||^2 - 2 q.c  (||q||^2 is constant)
             const float* v = &cent[size_t(c) * d]; float dot = 0;
             for (uint32_t j = 0; j < d; ++j) dot += qf[j] * v[j];
-            sc[c] = {cnorm[c] - 2 * dot, c};
+            sc[c] = {g_ip ? -2 * dot : cnorm[c] - 2 * dot, c};   // ip: centroids with the largest inner product
         }
         const size_t nc = std::min<size_t>(C, (want + r - 1) / r);
         std::partial_sort(sc.begin(), sc.begin() + nc, sc.end());
@@ -291,10 +323,18 @@ static EntryIndex g_entry; static bool g_has_entry = false;   // --sq4-mix a: re
 static std::unique_ptr<ksg::SQ4> g_sq4;   // --sq4-file: in-memory 4-bit refine (replaces exact refine reads)  // --dense-adc: table-based dense distance
 
 template <typename T>
-inline float exact_distance(const T* q, const T* v, size_t dim) { return squared_l2_distance_avx512<T>(q, v, dim); }
+inline float exact_distance(const T* q, const T* v, size_t dim) {
+    if constexpr (std::is_same<T, float>::value) { if (g_ip) return t_ip_cq - 2.f * ip_dot(q, v, dim); }
+    return squared_l2_distance_avx512<T>(q, v, dim);
+}
 template <typename T>
 inline float exact_distance(const T* q, const VecMMapReader<T>& vecs, GID_Type id, size_t dim) {
-    return squared_l2_distance_avx512<T>(q, vecs.vector_data_unchecked(id), dim);
+    return exact_distance<T>(q, vecs.vector_data_unchecked(id), dim);
+}
+template <typename T>
+inline void dist_batch2(const T* q, const T* v0, const T* v1, size_t dim, DisType& d0, DisType& d1) {
+    if constexpr (std::is_same<T, float>::value) { if (g_ip) { d0 = exact_distance<T>(q, v0, dim); d1 = exact_distance<T>(q, v1, dim); return; } }
+    squared_l2_batch2<T>(q, v0, v1, dim, d0, d1);
 }
 
 // ---- data-type dispatch for the SQ sidecar and the co-located record vectors (uint8 d=128: SQ4/SQ5 + u8 records;
@@ -312,7 +352,7 @@ template <class T> inline float sq_dist_t(const T* q, uint64_t id) {
     if (g_exact_base) return exact_frontier_dist<T>(q, g_exact_n2o[id], g_exact_dim);   // DIAGNOSTIC (--colo-exact-frontier): every SQ score exact
     if (g_pqc) return g_pqc->distance(q, id);
     if constexpr (std::is_same<T, uint8_t>::value) return static_cast<float>(g_sq4->distance(q, id));
-    else return g_sqf->distance(q, id);
+    else return g_ip ? t_ip_cq - 2.f * (t_sqf_qb + g_sqf->dot_codes(t_sqf_qw.data(), id)) : g_sqf->distance(q, id);
 }
 template <class T> inline void sq_prefetch_t(uint64_t id) {
     if (g_pqc) g_pqc->prefetch(id);
@@ -329,6 +369,12 @@ template <class T> inline float rec_exact(const T* q, const uint8_t* rec, size_t
     if constexpr (std::is_same<T, uint8_t>::value) return exact_distance(q, rec, dim);
     else {
         const uint16_t* h = reinterpret_cast<const uint16_t*>(rec); __m512 acc = _mm512_setzero_ps(); size_t j = 0;
+        if (g_ip) {   // |q|^2 + M^2 - 2 <q, x> from the fp16 record
+            for (; j + 16 <= dim; j += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + j))), acc);
+            float dot = _mm512_reduce_add_ps(acc);
+            for (; j < dim; ++j) dot += q[j] * half_to_float(h[j]);
+            return t_ip_cq - 2.f * dot;
+        }
         for (; j + 16 <= dim; j += 16) {
             const __m512 t = _mm512_sub_ps(_mm512_loadu_ps(q + j), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + j))));
             acc = _mm512_fmadd_ps(t, t, acc);
@@ -647,7 +693,7 @@ void graph_search(const std::vector<T>& query, const VecMMapReader<T>& vecs,
                 size_t r = 0;
                 for (; r + 1 < refine; r += 2) {
                     DisType d0, d1;
-                    squared_l2_batch2<T>(query.data(), vecs.vector_data_unchecked(approx[order[r]].id),
+                    dist_batch2<T>(query.data(), vecs.vector_data_unchecked(approx[order[r]].id),
                                          vecs.vector_data_unchecked(approx[order[r + 1]].id), dim, d0, d1);
                     approx[order[r]].distance = d0;
                     approx[order[r + 1]].distance = d1;
@@ -673,7 +719,7 @@ void graph_search(const std::vector<T>& query, const VecMMapReader<T>& vecs,
                     if (v0 && v1 && !g_dense) {
                         if (g_io_stats) { io_note_vec(n0, false); io_note_vec(n1, false); }
                         DisType d0, d1;
-                        squared_l2_batch2<T>(query.data(), vecs.vector_data_unchecked(n0),
+                        dist_batch2<T>(query.data(), vecs.vector_data_unchecked(n0),
                                              vecs.vector_data_unchecked(n1), dim, d0, d1);
                         push(Neighbor(n0, d0));
                         push(Neighbor(n1, d1));
@@ -738,7 +784,10 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
     };
     for (const auto& c0 : seeds) {   // seeds arrive with original ids
         const uint32_t v = perm ? g_perm_o2n[c0.id] : c0.id;
-        if (v >= n || !visited.insert(v)) continue;
+        if (v >= n) continue;
+        const bool nw = visited.insert(v);
+        if (g_dump_origin) note_origin(v, 1, nw);
+        if (!nw) continue;
         push(Neighbor(v, c0.distance));
     }
     thread_local std::vector<Neighbor> expand_list; thread_local std::vector<uint64_t> secs; thread_local std::vector<const uint8_t*> bufs;
@@ -797,7 +846,12 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
         size_t cnt = colo.neighbor_count(rec);
         if (opt.neighbor_limit > 0) cnt = std::min(cnt, static_cast<size_t>(opt.neighbor_limit));
         fresh.clear();
-        for (size_t i = 0; i < cnt; ++i) { const uint32_t v = nb[i]; if (v < n && visited.insert(v)) fresh.push_back(v); }
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint32_t v = nb[i]; if (v >= n) continue;
+            const bool nw = visited.insert(v);
+            if (g_dump_origin) note_origin(v, 4, nw);
+            if (nw) fresh.push_back(v);
+        }
         approx.clear();
         for (size_t i = 0; i < fresh.size() && i < 8; ++i) sq_prefetch_t<T>(sqid(fresh[i]));
         for (size_t i = 0; i < fresh.size(); ++i) {
@@ -825,7 +879,13 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
             ++t_colo_stats.mem_expand;
             const auto nv = g_ksg->get_neighbors_view(static_cast<GL_Type>(c.id));
             mapprox.clear();
-            for (size_t i = 0; i < static_cast<size_t>(nv.count); ++i) { const uint32_t v = nv.data[i]; if (v < n && visited.insert(v)) sq_prefetch_t<T>(sqid(v)); else continue; mapprox.emplace_back(v, 0); }
+            for (size_t i = 0; i < static_cast<size_t>(nv.count); ++i) {
+                const uint32_t v = nv.data[i]; if (v >= n) continue;
+                const bool nw = visited.insert(v);
+                if (g_dump_origin) note_origin(v, 2, nw);
+                if (!nw) continue;
+                sq_prefetch_t<T>(sqid(v)); mapprox.emplace_back(v, 0);
+            }
             for (auto& a2 : mapprox) a2.distance = g_exact_base ? static_cast<DisType>(exact_frontier_dist<T>(query.data(), g_exact_n2o[a2.id], dim))
                                                                 : static_cast<DisType>(sq_dist_t<T>(query.data(), sqid(a2.id)));
             for (const auto& a2 : mapprox) push(a2);
@@ -847,6 +907,7 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
             t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rec) : u, rec_exact<T>(query.data(), rec, dim));
             note_exact(u, t_colo_exact.back().distance);
             if (g_dump_kind) t_colo_kind.push_back(kind);
+            if (g_dump_origin) t_colo_orig.push_back(origin_of(u));
             relax(rec);
             if (g_colo_free > 0) {
                 const uint32_t first = static_cast<uint32_t>((sct - 1) * colo.per_sector());
@@ -859,7 +920,7 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
                     if (top.size() >= cap && !(Neighbor(v, dv) < top.top())) continue;
                     expanded.insert(v); visited.insert(v);
                     if (top.size() < cap || Neighbor(v, dv) < top.top()) { top.push(Neighbor(v, dv)); if (top.size() > cap) top.pop(); }
-                    t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rv) : v, dv); note_exact(v, dv); if (g_dump_kind) t_colo_kind.push_back(1);
+                    t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rv) : v, dv); note_exact(v, dv); if (g_dump_kind) t_colo_kind.push_back(1); if (g_dump_origin) t_colo_orig.push_back(0);
                     ++t_colo_stats.free_expand; ++used;
                     relax(rv);
                 }
@@ -946,6 +1007,7 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
             t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rec) : u, rec_exact<T>(query.data(), rec, dim));
             note_exact(u, t_colo_exact.back().distance);
             if (g_dump_kind) t_colo_kind.push_back(newread[ei] ? 0 : 2);
+            if (g_dump_origin) t_colo_orig.push_back(origin_of(u));
             relax(rec);
             if (g_colo_free > 0) {
                 // the other records of this sector came with the same read
@@ -959,7 +1021,7 @@ static void graph_search_colo_sq(const std::vector<T>& query, const ksg::ColoGra
                     if (top.size() >= cap && !(Neighbor(v, dv) < top.top())) continue;
                     expanded.insert(v); visited.insert(v);
                     if (top.size() < cap || Neighbor(v, dv) < top.top()) { top.push(Neighbor(v, dv)); if (top.size() > cap) top.pop(); }
-                    t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rv) : v, dv); note_exact(v, dv); if (g_dump_kind) t_colo_kind.push_back(1);
+                    t_colo_exact.emplace_back(colo.has_orig() ? colo.orig_id(rv) : v, dv); note_exact(v, dv); if (g_dump_kind) t_colo_kind.push_back(1); if (g_dump_origin) t_colo_orig.push_back(0);
                     ++t_colo_stats.free_expand; ++used;
                     relax(rv);
                 }
@@ -1000,7 +1062,7 @@ void rerank_exact(const std::vector<T>& query, const VecMMapReader<T>& vecs, siz
     size_t i = 0;
     for (; i + 1 < count; i += 2) {
         DisType d0, d1;
-        squared_l2_batch2<T>(query.data(), vecs.vector_data_unchecked(ids[i]), vecs.vector_data_unchecked(ids[i + 1]),
+        dist_batch2<T>(query.data(), vecs.vector_data_unchecked(ids[i]), vecs.vector_data_unchecked(ids[i + 1]),
                              query.size(), d0, d1);
         exact.emplace_back(ids[i], d0);
         exact.emplace_back(ids[i + 1], d1);
@@ -1250,6 +1312,16 @@ int run(const Params& p) {
     if (!p.colo_file.empty()) { g_colo.reset(new ksg::ColoGraph(p.colo_file)); ssg_opt.colo = g_colo.get(); g_logger->info("co-located SSG: {} nodes, degree {}, {} per sector", g_colo->size(), g_colo->degree(), g_colo->per_sector()); }
     if (!p.sq4_file.empty()) { g_sq4.reset(new ksg::SQ4(p.sq4_file, p.sq4_resident, p.sq4_heap)); g_logger->info("SQ4 sidecar loaded: {} vectors", g_sq4->size()); }
     if (!p.sqf_file.empty()) { g_sqf.reset(new ksg::SQF(p.sqf_file, p.sq4_resident)); g_logger->info("SQF sidecar loaded: {} vectors, d={}", g_sqf->size(), g_sqf->dim()); }
+    if (p.metric != "l2" && p.metric != "ip") throw std::runtime_error("--metric l2|ip");
+    if (p.metric == "ip") {
+        if (!std::is_same<T, float>::value) throw std::runtime_error("--metric ip needs --data_type float");
+        if (p.ip_norm2 <= 0.f) throw std::runtime_error("--metric ip needs --ip-norm2 (largest squared norm of the base vectors)");
+        if (!p.pqc_file.empty() || !p.sq4_file.empty() || !p.colo_exact_frontier.empty() || p.search_distance != "exact" || p.trace_found)
+            throw std::runtime_error("--metric ip supports exact / SQF / co-located paths only (no PQC, SQ4, dense ADC, exact frontier, trace)");
+        if (g_sqf && g_sqf->packed()) throw std::runtime_error("--metric ip needs 8-bit SQF codes");
+        g_ip = true; g_ip_m2 = p.ip_norm2;
+        g_logger->info("metric: inner product, distance = |q|^2 + {} - 2 <q, x>", g_ip_m2);
+    }
     if (!p.pqc_file.empty()) { g_pqc.reset(new ksg::PQC(p.pqc_file)); g_logger->info("PQC sidecar loaded: {} vectors, {} B/vector (heap)", g_pqc->size(), g_pqc->bytes_per_vector()); }
     g_sq_only = p.sq_only && (g_pqc != nullptr || (std::is_same<T, uint8_t>::value ? g_sq4 != nullptr : g_sqf != nullptr));
     g_colo_free = p.colo_free;
@@ -1262,6 +1334,7 @@ int run(const Params& p) {
         if (!in) throw std::runtime_error("--colo-sq-results: cannot read " + p.colo_sq_results);
     }
     g_dump_kind = !p.dump_expanded.empty();
+    g_dump_origin = g_dump_kind && p.dump_origin;
     if (!p.colo_exact_frontier.empty()) {
         vecs.read_all_vectors_flat(); g_exact_base = vecs.vector_data_unchecked(0); g_exact_dim = vecs.dim();
         std::ifstream in(p.colo_exact_frontier + ".new2old", std::ios::binary); in.seekg(0, std::ios::end); g_exact_n2o.resize(static_cast<size_t>(in.tellg()) / 4);
@@ -1319,7 +1392,7 @@ int run(const Params& p) {
     std::vector<ThreadState> ts(static_cast<size_t>(threads));
     for (auto& s : ts) { s.visited_ksg.reserve(nv); s.visited_ssg.reserve(nv); }
 
-    std::mutex dump_mu; std::vector<char> dump_buf;
+    std::mutex dump_mu; std::vector<char> dump_buf, origin_buf;
     std::vector<std::vector<Neighbor>> results(nq);
     std::vector<double> latency_us(nq, 0.0);
     double sum_ksg_us = 0, sum_ssg_us = 0, sum_r1 = 0, sum_r2 = 0;
@@ -1333,10 +1406,17 @@ int run(const Params& p) {
         const auto t0 = std::chrono::high_resolution_clock::now();
         if (g_adc) g_adc->prepare(q.data());
         if (g_pqc) g_pqc->prepare(q.data());
+        if constexpr (std::is_same<T, float>::value) {
+            if (g_ip) {
+                t_ip_cq = ip_dot(q.data(), q.data(), q.size()) + g_ip_m2;
+                if (g_sqf) { t_sqf_qw.resize(g_sqf->padded_dim()); g_sqf->ip_weights(q.data(), t_sqf_qw.data(), t_sqf_qb); }
+            }
+        }
         if (g_io_stats) io_tracker().begin();
         if (g_track_exact) exact_set().clear();
         t_colo_exact.clear();
         t_colo_kind.clear();
+        if (g_dump_origin) { t_colo_orig.clear(); t_orig.clear(); }
         if (g_trace) { s.tr_ksg.begin(gt[qi], 100); s.tr_ssg.begin(gt[qi], 100); }
         if (g_has_entry) {
             thread_local std::vector<GID_Type> st_ids;
@@ -1376,8 +1456,13 @@ int run(const Params& p) {
                 dump_buf.insert(dump_buf.end(), reinterpret_cast<const char*>(&cnt), reinterpret_cast<const char*>(&cnt) + 4);
                 // id | kind << 30 (kind: 0 = expansion that read a new sector, 2 = expansion without a new read, 1 = free in-sector expansion)
                 for (size_t k = 0; k < t_colo_exact.size(); ++k) {
-                    const uint32_t v = static_cast<uint32_t>(t_colo_exact[k].id) | (uint32_t(k < t_colo_kind.size() ? t_colo_kind[k] : 0) << 30);
+                    const uint32_t v = static_cast<uint32_t>(t_colo_exact[k].id) | (uint32_t(k < t_colo_kind.size() ? t_colo_kind[k] : 3) << 30);
                     dump_buf.insert(dump_buf.end(), reinterpret_cast<const char*>(&v), reinterpret_cast<const char*>(&v) + 4);
+                }
+                if (g_dump_origin) {   // f.origin: per query [qid][cnt] then cnt origin bytes (parallel to the entries above; 0 when unknown)
+                    origin_buf.insert(origin_buf.end(), reinterpret_cast<const char*>(&qid), reinterpret_cast<const char*>(&qid) + 4);
+                    origin_buf.insert(origin_buf.end(), reinterpret_cast<const char*>(&cnt), reinterpret_cast<const char*>(&cnt) + 4);
+                    for (size_t k = 0; k < t_colo_exact.size(); ++k) origin_buf.push_back(static_cast<char>(k < t_colo_orig.size() ? t_colo_orig[k] : 0));
                 }
             }
             if (g_colo) {
@@ -1484,6 +1569,7 @@ int run(const Params& p) {
         g_logger->info("  all true neighbours  n={:<9} indeg:{}", all_total, line);
     }
     if (!p.dump_expanded.empty()) { std::ofstream df(p.dump_expanded, std::ios::binary); df.write(dump_buf.data(), static_cast<std::streamsize>(dump_buf.size())); }
+    if (g_dump_origin) { std::ofstream of(p.dump_expanded + ".origin", std::ios::binary); of.write(origin_buf.data(), static_cast<std::streamsize>(origin_buf.size())); }
     save_results(p.result_file, results);
     return 0;
 }

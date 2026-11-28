@@ -36,11 +36,13 @@ public:
         double bias = 0;
         for (uint32_t j = 0; j < d_; ++j) { a_[j] = 1.f / st_[j]; b_[j] = -lo[j] / st_[j] - 0.5f; w_[j] = st_[j] * st_[j]; bias += st_[j] * double(st_[j]) / 12.0; }
         bias_ = static_cast<float>(bias);
+        lo_.assign(lo, lo + d_); st_v_.assign(st_, st_ + d_);
         codes_ = map_ + 16 + 8ull * d_;
     }
     ~SQF() { if (map_ && map_ != MAP_FAILED) munmap(map_, bytes_); }
     uint32_t size() const { return n_; }
     uint32_t dim() const { return d_; }
+    uint32_t padded_dim() const { return dp_; }
     uint32_t bytes_per_vector() const { return rec_; }
     inline void prefetch(uint64_t id) const { const uint8_t* c = codes_ + id * rec_; for (uint32_t o = 0; o < rec_; o += 64) __builtin_prefetch(c + o, 0, 1); }
     inline float distance(const float* q, uint64_t id) const {
@@ -56,6 +58,23 @@ public:
         for (; j < d_; ++j) { const float t = q[j] * a_[j] + b_[j] - float(c[j]); s += w_[j] * t * t; }
         s -= bias_;
         return s < 0.f ? 0.f : s;
+    }
+    bool packed() const { return packed_; }
+    // per-query weights for the inner-product estimate: qw[j] = q_j step_j (qw sized dim rounded up to 16, tail zero), qb = constant
+    void ip_weights(const float* q, float* qw, float& qb) const {
+        double b = 0;
+        for (uint32_t j = 0; j < d_; ++j) { qw[j] = q[j] * st_v_[j]; b += double(q[j]) * (lo_[j] + 0.5 * st_v_[j]); }
+        for (uint32_t j = d_; j < dp_; ++j) qw[j] = 0.f;
+        qb = static_cast<float>(b);
+    }
+    inline float dot_codes(const float* qw, uint64_t id) const {   // sum_j qw_j c_j (8-bit codes)
+        const uint8_t* c = codes_ + id * rec_;
+        __m512 acc = _mm512_setzero_ps(); uint32_t j = 0;
+        for (; j + 16 <= d_; j += 16)
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(qw + j), _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + j)))), acc);
+        float s = _mm512_reduce_add_ps(acc);
+        for (; j < d_; ++j) s += qw[j] * float(c[j]);
+        return s;
     }
 private:
     // 4-bit packed: 8 bytes -> 16 dimensions (low nibble = even dim, high nibble = odd dim)
@@ -75,7 +94,7 @@ private:
     }
     bool packed_ = false; uint32_t rec_ = 0;
     uint8_t* map_ = nullptr; const uint8_t* codes_ = nullptr; size_t bytes_ = 0;
-    uint32_t n_ = 0, d_ = 0, bits_ = 8, dp_ = 0; float bias_ = 0; std::vector<float> a_, b_, w_;
+    uint32_t n_ = 0, d_ = 0, bits_ = 8, dp_ = 0; float bias_ = 0; std::vector<float> a_, b_, w_, lo_, st_v_;
 };
 
 }  // namespace ksg

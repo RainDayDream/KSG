@@ -86,6 +86,31 @@ struct DataF {
     }
 };
 
+// float base, maximum-inner-product graphs: dist(i, j) = 2 M^2 - 2 <x_i, x_j> (M = largest norm; >= 0 by Cauchy-Schwarz), scaled and
+// rounded to int32 like DataF. For a fixed i the order is the inner-product order, so the search-based candidate generation is the
+// inner-product search from i. Inner product is not a metric: use with Opt.prune = false (keep the R best candidates).
+struct DataIP {
+    uint32_t n, d; const float* v = nullptr; float m2 = 0, scale = 1e6f;
+    explicit DataIP(const std::string& path) {
+        size_t b; const uint8_t* m = map_ro(path, b);
+        std::memcpy(&n, m, 4); std::memcpy(&d, m + 4, 4); v = reinterpret_cast<const float*>(m + 8);
+        if (b != 8 + size_t(n) * d * 4) { std::fprintf(stderr, "not a float32 base file\n"); std::exit(1); }
+        double mx = 0;
+        #pragma omp parallel for reduction(max:mx)
+        for (uint32_t i = 0; i < n; ++i) { double q = 0; for (uint32_t j = 0; j < d; ++j) q += double(v[size_t(i) * d + j]) * v[size_t(i) * d + j]; mx = std::max(mx, q); }
+        m2 = float(mx);
+        if (4.0 * mx * scale > 2.0e9) scale = float(2.0e9 / (4.0 * mx));
+        std::fprintf(stderr, "DataIP: n=%u d=%u max norm^2=%g scale=%g\n", n, d, double(m2), double(scale));
+    }
+    const float* vec(uint32_t i) const { return v + size_t(i) * d; }
+    inline int32_t dist(uint32_t i, uint32_t j) const {
+        const float* a = vec(i); const float* b = vec(j); __m512 acc = _mm512_setzero_ps(); uint32_t k = 0;
+        for (; k + 16 <= d; k += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_loadu_ps(b + k), acc);
+        float dot = _mm512_reduce_add_ps(acc); for (; k < d; ++k) dot += a[k] * b[k];
+        const double r = (2.0 * m2 - 2.0 * double(dot)) * scale; return r < 0 ? 0 : r > 2.1e9 ? 2100000000 : int32_t(r + 0.5);
+    }
+};
+
 struct Graph {
     uint32_t n, R; std::vector<uint32_t> a;   // a[i*(R+1)] = count, then R ids
     Graph(uint32_t n_, uint32_t R_) : n(n_), R(R_), a(size_t(n_) * (R_ + 1), 0) {}
@@ -103,13 +128,14 @@ static void save_graph(const Graph& g, const std::string& path) {
     std::fwrite(h, 4, 2, f); std::fwrite(g.a.data(), 4, g.a.size(), f); std::fclose(f);
 }
 
-struct Opt { bool save_rounds = true; uint32_t R = 96, Lc = 128, C = 512, rounds = 2, entries = 8, rev = 32; float alpha = 1.2f; bool backlink = true, fill = true; };
+struct Opt { bool save_rounds = true; uint32_t R = 96, Lc = 128, C = 512, rounds = 2, entries = 8, rev = 32; float alpha = 1.2f; bool backlink = true, fill = true, prune = true; };
 
 // robust prune: `cand` = (dist, id) sorted ascending, unique, self removed
 template <class DT>
 static void robust_prune(const DT& D, std::vector<std::pair<int32_t, uint32_t>>& cand, uint32_t C, const Opt& o, std::vector<uint32_t>& out) {
     if (cand.size() > C) cand.resize(C);
     out.clear();
+    if (!o.prune) { for (size_t x = 0; x < cand.size() && out.size() < o.R; ++x) out.push_back(cand[x].second); return; }   // --prune 0: R best
     const double a2 = double(o.alpha) * o.alpha;
     for (size_t x = 0; x < cand.size() && out.size() < o.R; ++x) {
         bool occ = false;
